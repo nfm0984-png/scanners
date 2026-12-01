@@ -359,28 +359,37 @@ def v2_deep(w, status, sizes):
     raise last
 
 
-def v2_year(w, max_rows=1500):
-    """Closed bets going back up to a year (pages with offset; stops if the API ignores offset)."""
-    rows = v2_deep(w, "CLOSED", (100, 50))
-    first = (rows[0].get("title"), rows[0].get("outcome")) if rows else None
-    cutoff = time.time() - 365 * 86400
-    off = len(rows)
-    while rows and len(rows) < max_rows and off >= 50:
-        oldest = min(tsec(r.get("last_event_at") or r.get("timestamp")) or time.time() for r in rows)
-        if oldest < cutoff:
-            break
+def v2_pages(w, status, max_rows, cutoff=None):
+    """Page through ALL of a wallet's positions. The API is cursor-only: passing offset gets HTTP 400,
+    which used to stop history at the first ~100 bets."""
+    rows, cur = [], None
+    while len(rows) < max_rows:
+        q = f"{DATA_API}/v2/positions?user={w}&status={status}&limit=1000"
+        if status == "CLOSED":
+            q += "&sort_by=TIMESTAMP&sort_direction=DESC"
+        if cur:
+            q += "&cursor=" + urllib.parse.quote(cur)
         try:
-            more = rows_of(get(f"{DATA_API}/v2/positions?user={w}&status=CLOSED&limit=100&offset={off}&sort_by=TIMESTAMP&sort_direction=DESC"))
+            j = get(q)
         except Exception:
+            if rows:
+                break
+            return v2_deep(w, status, (100, 50))
+        got = rows_of(j)
+        rows += got
+        pg = j.get("pagination") if isinstance(j, dict) else None
+        cur = pg.get("next_cursor") if pg and pg.get("has_more") else None
+        if not got or not cur:
             break
-        if not more or (more[0].get("title"), more[0].get("outcome")) == first:
-            break
-        rows += more
-        off += len(more)
-        if len(more) < 50:
+        if cutoff and min(tsec(r.get("last_event_at") or r.get("timestamp")) or time.time() for r in got) < cutoff:
             break
         time.sleep(0.2)
     return rows
+
+
+def v2_year(w, max_rows=5000):
+    """Closed bets going back up to a year."""
+    return v2_pages(w, "CLOSED", max_rows, time.time() - 365 * 86400)
 
 
 def tsec(x):
@@ -439,7 +448,9 @@ def wallets_data(wallets):
     pos, closed = {}, {}
     for i, w in enumerate(wallets):
         try:
-            pos[w] = slim([from_v2(r) for r in v2_deep(w, "OPEN", (100, 60))], POS_KEYS)
+            open_all = [from_v2(r) for r in v2_pages(w, "OPEN", 4000)]
+            OPEN_ALL[w] = open_all
+            pos[w] = slim(open_all[:100], POS_KEYS)
         except Exception as e:
             print("positions fail", w, e, file=sys.stderr)
             try:
@@ -448,7 +459,9 @@ def wallets_data(wallets):
                 print("orca positions fail", w, e2, file=sys.stderr)
         try:
             full = [from_v2(r) for r in v2_year(w)]
-            STATS[w] = period_stats(settled(full, pos.get(w)))
+            st_rows = settled(full, OPEN_ALL.get(w) or pos.get(w))
+            STATS[w] = period_stats(st_rows)
+            CATS[w] = cat_records(st_rows)
             closed[w] = slim(full[:100], CLOSED_KEYS)
         except Exception as e:
             print("closed fail", w, e, file=sys.stderr)
@@ -458,6 +471,72 @@ def wallets_data(wallets):
 
 ERR = [""]
 STATS = {}
+CATS = {}
+OPEN_ALL = {}
+
+# Sport detection is read from whale.html so the page and the server always agree.
+def _sport_rules():
+    import re
+    try:
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whale.html"), encoding="utf-8").read()
+        i = src.index("var SPT=["); spt = src[i:src.index("];", i)]
+        i = src.index("var TM={"); tm = src[i:src.index("};", i)]
+        rules = [(re.compile(b), l) for b, l in re.findall(r'\[/(.*?)/,"([^"]+)","[^"]*"\]', spt)]
+        teams = [(re.compile(b.replace("\\\\", "\\")), l) for l, b in re.findall(r'(\w+):\{e:"[^"]*",r:new RegExp\("(.*?)","g"\)\}', tm)]
+        return rules, teams
+    except Exception as e:
+        print("sport rules fail", e, file=sys.stderr)
+        return [], []
+
+
+SPORT_RULES = _sport_rules()
+
+
+def sport_of(t):
+    t = str(t or "").lower()
+    rules, teams = SPORT_RULES
+    for rx, l in rules:
+        if rx.search(t):
+            return l
+    best, bn = None, 0
+    for rx, l in teams:
+        n = len(set(rx.findall(t)))
+        if n > bn:
+            best, bn = l, n
+    return best or "Other"
+
+
+VET_N = 15
+
+
+def cat_records(rows):
+    """Per-sport record on the FULL year of settled bets, same formula as the page's catRec:
+    edge = time-weighted (win - price paid), trust shrinks it toward 0 until there are many bets."""
+    now, acc = time.time(), {}
+    for p in rows:
+        x = num(p.get("realizedPnl")) or 0
+        if not x:
+            continue
+        l = sport_of(str(p.get("title") or "") + " " + str(p.get("slug") or ""))
+        if l == "Other":
+            continue
+        a = acc.setdefault(l, [0, 0, 0.0, 0.0, 0.0])
+        a[0] += 1
+        a[1] += 1 if x > 0 else 0
+        a[4] += x
+        ap = num(p.get("avgPrice"))
+        if ap and 0 < ap < 1:
+            ts = tsec(p.get("timestamp")) or now
+            wt = 0.5 ** (max(0, now - ts) / 86400 / 120)
+            a[2] += wt * ((1 if x > 0 else 0) - ap)
+            a[3] += wt
+    out = {}
+    for l, (n, w, es, en, pnl) in acc.items():
+        edge = es / en if en else None
+        tr = edge * en / (en + 30) if edge is not None else 0
+        out[l] = {"n": n, "w": w, "l": n - w, "pnl": round(pnl), "edge": round(edge, 4) if edge is not None else None,
+                  "trust": round(tr, 4), "vet": n >= VET_N and tr > 0, "cold": n >= VET_N and tr <= 0}
+    return out
 
 
 def period_filter(lb):
@@ -467,6 +546,8 @@ def period_filter(lb):
         if not st:
             continue
         r["per"] = st
+        if CATS.get(wallet_of(r)) is not None:
+            r["cat"] = CATS[wallet_of(r)]
         if st["n30"] < 3:
             r["drop"] = r.get("drop") or "too few bets this month"
         elif st["p30"] <= 0:
@@ -479,6 +560,66 @@ def period_filter(lb):
     print("period drops:", len(dropped), "kept:", len(lb))
     for i, r in enumerate(lb):
         r["rank"] = i + 1
+
+
+def kalshi_games():
+    """Open single-game markets on Kalshi (who wins a game/match/fight), so the page can show what a
+    double pays on Kalshi next to Polymarket's price. Series are discovered, not hard-coded."""
+    out, dbg = [], {"series": [], "err": ""}
+    try:
+        sj = get(KALSHI + "/series?category=Sports")
+        ser = (sj.get("series") if isinstance(sj, dict) else sj) or []
+    except Exception as e:
+        dbg["err"] += "series: " + str(e)[:150] + " "
+        ser = []
+    tick = [str(x.get("ticker") or "") for x in ser if isinstance(x, dict)]
+    tick = [t for t in tick if re_game(t)]
+    for t in ("KXNBAGAME", "KXNFLGAME", "KXNHLGAME", "KXMLBGAME", "KXNCAAFGAME", "KXNCAAMBGAME", "KXWNBAGAME", "KXEPLGAME", "KXUCLGAME", "KXLALIGAGAME", "KXSERIEAGAME", "KXBUNDESLIGAGAME", "KXLIGUE1GAME", "KXMLSGAME", "KXUFCFIGHT", "KXATPMATCH", "KXWTAMATCH"):
+        if t not in tick:
+            tick.append(t)
+    dbg["series"] = tick[:80]
+    now = time.time()
+    for t in tick[:80]:
+        cur, n = "", 0
+        while n < 3:
+            q = f"{KALSHI}/markets?series_ticker={urllib.parse.quote(t)}&status=open&limit=1000" + (f"&cursor={urllib.parse.quote(cur)}" if cur else "")
+            try:
+                j = get(q, tries=1)
+            except Exception as e:
+                dbg["err"] += t + ": " + str(e)[:80] + " "
+                break
+            for m in j.get("markets", []) or []:
+                ct = tsec(m.get("expected_expiration_time") or m.get("close_time"))
+                if ct and ct > now + 4 * 86400:
+                    continue
+                def px(side):
+                    for k in (side + "_ask_dollars", side + "_ask"):
+                        v = m.get(k)
+                        if v is None or v == "":
+                            continue
+                        try:
+                            v = float(v)
+                        except Exception:
+                            continue
+                        return round(v / 100.0, 4) if k.endswith("_ask") and v > 1 else round(v, 4)
+                    return None
+                out.append({"t": m.get("ticker"), "e": m.get("event_ticker"), "ttl": m.get("title"),
+                            "y": m.get("yes_sub_title"), "r": str(m.get("rules_primary") or "")[:220],
+                            "ya": px("yes"), "na": px("no"), "ct": int(ct) if ct else None})
+            n += 1
+            cur = j.get("cursor") or ""
+            if not cur:
+                break
+            time.sleep(0.15)
+    if out:
+        dbg["sample"] = out[:3]
+    print("kalshi game markets:", len(out), "series:", len(tick))
+    return {"m": out, "dbg": dbg}
+
+
+def re_game(t):
+    import re
+    return bool(re.search(r"(GAME|MATCH|FIGHT)$", t.upper()))
 
 
 def kalshi_combos():
@@ -615,6 +756,12 @@ def main():
     k = kalshi_combos()
     print("kalshi combo trades:", k["combo"], "big:", len(k["rows"]))
     dump("kalshi.json", k)
+    try:
+        g = kalshi_games()
+        g["t"] = t
+        dump("kalshi_games.json", g)
+    except Exception as e:
+        print("kalshi games fail", e, file=sys.stderr)
     dump("meta.json", {"t": t, "lb": len(lb)})
 
 
