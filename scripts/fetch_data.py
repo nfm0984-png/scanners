@@ -520,16 +520,25 @@ def cat_records(rows):
         l = sport_of(str(p.get("title") or "") + " " + str(p.get("slug") or ""))
         if l == "Other":
             continue
-        a = acc.setdefault(l, [0, 0, 0.0, 0.0, 0.0])
-        a[0] += 1
-        a[1] += 1 if x > 0 else 0
-        a[4] += x
-        ap = num(p.get("avgPrice"))
-        if ap and 0 < ap < 1:
-            ts = tsec(p.get("timestamp")) or now
-            wt = 0.5 ** (max(0, now - ts) / 86400 / 120)
-            a[2] += wt * ((1 if x > 0 else 0) - ap)
-            a[3] += wt
+        for l in ([l, "Props"] if is_prop(p.get("title")) else [l]):
+            a = acc.setdefault(l, [0, 0, 0.0, 0.0, 0.0])
+            _acc(a, p, x, now)
+    return _cat_out(acc)
+
+
+def _acc(a, p, x, now):
+    a[0] += 1
+    a[1] += 1 if x > 0 else 0
+    a[4] += x
+    ap = num(p.get("avgPrice"))
+    if ap and 0 < ap < 1:
+        ts = tsec(p.get("timestamp")) or now
+        wt = 0.5 ** (max(0, now - ts) / 86400 / 120)
+        a[2] += wt * ((1 if x > 0 else 0) - ap)
+        a[3] += wt
+
+
+def _cat_out(acc):
     out = {}
     for l, (n, w, es, en, pnl) in acc.items():
         edge = es / en if en else None
@@ -572,21 +581,36 @@ def kalshi_games():
     except Exception as e:
         dbg["err"] += "series: " + str(e)[:150] + " "
         ser = []
-    tick = [str(x.get("ticker") or "") for x in ser if isinstance(x, dict)]
-    tick = [t for t in tick if re_game(t)]
-    for t in ("KXNBAGAME", "KXNFLGAME", "KXNHLGAME", "KXMLBGAME", "KXNCAAFGAME", "KXNCAAMBGAME", "KXWNBAGAME", "KXEPLGAME", "KXUCLGAME", "KXLALIGAGAME", "KXSERIEAGAME", "KXBUNDESLIGAGAME", "KXLIGUE1GAME", "KXMLSGAME", "KXUFCFIGHT", "KXATPMATCH", "KXWTAMATCH"):
-        if t not in tick:
-            tick.append(t)
-    dbg["series"] = tick[:80]
+    allser = [str(x.get("ticker") or "") for x in ser if isinstance(x, dict)]
+    found = [t for t in allser if re_game(t)]
+    import re
+    props = ["KXNBAPTS", "KXNBAREB", "KXNBAAST", "KXNBA3PT"] + [t for t in allser if re.match(r"^KX(NBA|NFL|NHL|MLB|WNBA|NCAAF|NCAAMB)[A-Z0-9]*(PTS|REB|AST|3PT|PASSYDS|RUSHYDS|RECYDS|REC|RECS|PASSTDS|ANYTD|TDS|GOALS?|SOG|PTSNHL|HR|HITS|KS|TB)$", t)]
+    props = list(dict.fromkeys(props))[:16]
+    # The big leagues first, so rate limits never push them out; then whatever else Kalshi lists.
+    main = ["KXNBAGAME", "KXNFLGAME", "KXNHLGAME", "KXMLBGAME", "KXNCAAFGAME", "KXNCAAMBGAME", "KXWNBAGAME", "KXEPLGAME",
+            "KXUCLGAME", "KXLALIGAGAME", "KXSERIEAGAME", "KXBUNDESLIGAGAME", "KXLIGUE1GAME", "KXMLSGAME", "KXUELGAME",
+            "KXUFCFIGHT", "KXMMAFIGHT", "KXATPMATCH", "KXWTAMATCH", "KXFACUPGAME", "KXCOPPAITALIAGAME", "KXLIGAPORTUGALGAME",
+            "KXEREDIVISIEGAME", "KXLIGAMXGAME", "KXCS2GAME", "KXLOLGAME", "KXVALORANTGAME", "KXDOTA2GAME"]
+    tick = [t for t in main if t in found or not found] + [t for t in found if t not in main]
+    tick = tick[:60] + [t for t in props if t not in tick]
+    dbg["series"] = tick
     now = time.time()
     for t in tick[:80]:
         cur, n = "", 0
         while n < 3:
             q = f"{KALSHI}/markets?series_ticker={urllib.parse.quote(t)}&status=open&limit=1000" + (f"&cursor={urllib.parse.quote(cur)}" if cur else "")
-            try:
-                j = get(q, tries=1)
-            except Exception as e:
-                dbg["err"] += t + ": " + str(e)[:80] + " "
+            j = None
+            for wait in (0, 2, 5):
+                time.sleep(wait)
+                try:
+                    j = get(q, tries=1)
+                    break
+                except Exception as e:
+                    if "429" not in str(e):
+                        break
+                    err = e
+            if j is None:
+                dbg["err"] += t + " "
                 break
             for m in j.get("markets", []) or []:
                 ct = tsec(m.get("expected_expiration_time") or m.get("close_time"))
@@ -610,11 +634,78 @@ def kalshi_games():
             cur = j.get("cursor") or ""
             if not cur:
                 break
-            time.sleep(0.15)
+            time.sleep(0.3)
+        time.sleep(0.35)
     if out:
         dbg["sample"] = out[:3]
     print("kalshi game markets:", len(out), "series:", len(tick))
     return {"m": out, "dbg": dbg}
+
+
+PROP_RX = None
+
+
+def is_prop(t):
+    """Player prop: 'LeBron James: Points O/U 25.5', 'Will X score 2+ goals?'. Game lines (a 'vs' before the colon) are not props."""
+    import re
+    global PROP_RX
+    if PROP_RX is None:
+        st = (r"points|rebounds|assists|steals|blocks|threes|three-pointers|3-pointers|rushing yards|receiving yards|passing yards|"
+              r"receptions|passing tds|passing touchdowns|rushing tds|receiving tds|touchdowns|interceptions|strikeouts|hits|home runs|"
+              r"total bases|rbis|goals|shots on target|shots|saves|sacks|tackles|pra")
+        PROP_RX = re.compile(r"^(?:will\s+)?[A-Z][\w.'\- ]+?(?::|\s+(?:to\s+)?(?:score|record|have|get|throw|rush|catch|make|hit|total))[^?]*?\b(" + st + r")\b", re.I)
+    t = str(t or "")
+    if re.search(r"season|leader|\bmost\b|\blead the\b|mvp|award", t, re.I):
+        return False
+    head = t.split(":")[0]
+    if re.search(r"\s(vs\.?|v|@)\s", head, re.I) or re.search(r"\bwin\b|spread|moneyline", head, re.I):
+        return False
+    return bool(PROP_RX.search(t))
+
+
+def backtest_one(w, key):
+    """Orca's copy backtest: what copying this wallet's resolved positions would have returned."""
+    j = get(f"{ORCA}/api/v2/whale/{w}/backtest?limit=500", {"X-API-Key": key, "Authorization": "Bearer " + key}, tries=2)
+    if not isinstance(j, dict):
+        return None
+    sm = j.get("summary") or {}
+    ps = j.get("positions") or rows_of(j) or []
+    now, cost, pnl, n, won, flat, c30, p30, n30 = time.time(), 0.0, 0.0, 0, 0, 0.0, 0.0, 0.0, 0
+    for p in ps:
+        if not isinstance(p, dict) or p.get("won") is None:
+            continue
+        nc, x, ap = num(p.get("net_cost")) or 0, num(p.get("pnl")) or 0, num(p.get("avg_entry_price"))
+        n += 1
+        won += 1 if p.get("won") else 0
+        cost += abs(nc)
+        pnl += x
+        if ap and 0 < ap < 1:
+            flat += (1 / ap - 1) if p.get("won") else -1
+        t = tsec(p.get("resolved_at"))
+        if t and now - t <= 30 * 86400:
+            c30 += abs(nc); p30 += x; n30 += 1
+    if not n:
+        return {"n": 0, "sum": {k: sm.get(k) for k in ("total", "resolved", "wins", "losses", "win_rate", "total_pnl")}}
+    return {"n": n, "w": won, "roi": round(pnl / cost, 4) if cost else None, "flat": round(flat / n, 4),
+            "pnl": round(pnl), "n30": n30, "roi30": round(p30 / c30, 4) if c30 else None}
+
+
+def backtests(lb):
+    key = os.environ.get("ORCA_KEY", "")
+    if not key:
+        return
+    ok = 0
+    for r in lb[:80]:
+        w = wallet_of(r)
+        try:
+            bt = backtest_one(w, key)
+            if bt:
+                r["bt"] = bt
+                ok += 1
+        except Exception as e:
+            print("backtest fail", w, str(e)[:100], file=sys.stderr)
+        time.sleep(0.15)
+    print("backtests:", ok)
 
 
 def re_game(t):
@@ -750,6 +841,10 @@ def main():
         if lb and lb[0].get("q") is not None:
             recent_form(lb, closed, pos)
             period_filter(lb)
+            try:
+                backtests(lb)
+            except Exception as e:
+                print("backtests fail", e, file=sys.stderr)
             dump("leaderboard.json", lb)
         dump("positions.json", pos)
         dump("closed.json", closed)
