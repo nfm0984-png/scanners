@@ -690,22 +690,71 @@ def backtest_one(w, key):
             "pnl": round(pnl), "n30": n30, "roi30": round(p30 / c30, 4) if c30 else None}
 
 
+def daily_one(w, key):
+    """Orca daily P&L for the last 3 weeks, newest first: [[day, pnl], ...] (active days only)."""
+    since = int(time.time()) - 21 * 86400
+    j = get(f"{ORCA}/api/v2/business/wallet/{w}/pnl-daily?since={since}", {"X-API-Key": key, "Authorization": "Bearer " + key}, tries=2)
+    D = (j.get("days") or j.get("data") or j.get("rows")) if isinstance(j, dict) else j
+    out = []
+    for d in D or []:
+        if not isinstance(d, dict):
+            continue
+        day, x = str(d.get("day") or d.get("date") or ""), num(d.get("pnl_usd") if d.get("pnl_usd") is not None else d.get("pnl"))
+        if day and x is not None and abs(x) >= 1:
+            out.append({"d": day, "p": round(x, 2)})
+    out.sort(key=lambda z: z["d"], reverse=True)
+    return out[:10]
+
+
+OLD_LB = None
+
+
+def _old_lb():
+    global OLD_LB
+    if OLD_LB is not None:
+        return OLD_LB
+    try:
+        with open(os.path.join(OUT, "leaderboard.json")) as f:
+            OLD_LB = {wallet_of(r): r for r in json.load(f)}
+    except Exception:
+        OLD_LB = {}
+    return OLD_LB
+
+
 def backtests(lb):
+    """Orca backtest + daily P&L per leaderboard capper. Needs the ORCA_KEY repo secret.
+    Re-uses results younger than 3 hours so the Orca daily request limit is not wasted."""
     key = os.environ.get("ORCA_KEY", "")
     if not key:
+        print("backtests: skipped (no ORCA_KEY secret)")
         return
-    ok = 0
+    old, now, ok, okd = _old_lb(), time.time(), 0, 0
     for r in lb[:80]:
         w = wallet_of(r)
-        try:
-            bt = backtest_one(w, key)
-            if bt:
-                r["bt"] = bt
-                ok += 1
-        except Exception as e:
-            print("backtest fail", w, str(e)[:100], file=sys.stderr)
-        time.sleep(0.15)
-    print("backtests:", ok)
+        o = old.get(w) or {}
+        if o.get("bt") and now - (o.get("btT") or 0) < 3 * 3600:
+            r["bt"], r["btT"] = o["bt"], o["btT"]
+            ok += 1
+        else:
+            try:
+                bt = backtest_one(w, key)
+                if bt:
+                    r["bt"], r["btT"] = bt, int(now)
+                    ok += 1
+            except Exception as e:
+                print("backtest fail", w, str(e)[:100], file=sys.stderr)
+            time.sleep(0.15)
+        if o.get("daily") is not None and now - (o.get("dailyT") or 0) < 3 * 3600:
+            r["daily"], r["dailyT"] = o["daily"], o["dailyT"]
+            okd += 1
+        else:
+            try:
+                r["daily"], r["dailyT"] = daily_one(w, key), int(now)
+                okd += 1
+            except Exception as e:
+                print("daily fail", w, str(e)[:100], file=sys.stderr)
+            time.sleep(0.15)
+    print("backtests:", ok, "daily:", okd)
 
 
 def re_game(t):
@@ -827,6 +876,7 @@ def dump(name, obj):
 
 def main():
     t = int(time.time() * 1000)
+    _old_lb()  # remember last run's backtests before leaderboard.json is overwritten
     lb = leaderboard()
     print("leaderboard rows:", len(lb))
     if lb:
