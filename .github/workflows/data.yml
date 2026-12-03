@@ -24,7 +24,7 @@ jobs:
       - run: python scripts/fetch_data.py
         env:
           ORCA_KEY: ${{ secrets.ORCA_KEY }}
-          POLYWHALER_KEY: ${{ secrets.POLYWHALER_KEY }}
+          POLYWHALER_KEY: ${{ secrets.ORCA2 || secrets.POLYWHALER_KEY }}
       - name: Commit data
         run: |
           git config user.name "scanner-data-bot"
