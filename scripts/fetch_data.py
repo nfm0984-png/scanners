@@ -832,12 +832,28 @@ def kalshi_combos():
 
 PW = "https://polywhaler.com/api/v2"
 PW_HOURS = int(os.environ.get("PW_HOURS", "12"))
+# The key is shared with another scanner: this one never uses more than PW_DAILY_CAP requests per UTC day,
+# and paces itself to ~40/minute so both together stay under Polywhaler's 100/minute.
+PW_DAILY_CAP = int(os.environ.get("PW_DAILY_CAP", "5000"))
+PW_USED = {"day": "", "n": 0}
+
+
+class PWCap(Exception):
+    pass
 
 
 def pw_get(path, key):
-    j = get(PW + path, {"Authorization": "Bearer " + key}, tries=2)
-    time.sleep(0.7)  # stay well under 100 requests/minute
-    return j
+    import datetime
+    day = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+    if PW_USED["day"] != day:
+        PW_USED.update(day=day, n=0)
+    if PW_USED["n"] >= PW_DAILY_CAP:
+        raise PWCap("daily cap reached")
+    PW_USED["n"] += 1  # count every attempt, failed ones too
+    try:
+        return get(PW + path, {"Authorization": "Bearer " + key}, tries=1)
+    finally:
+        time.sleep(1.5)
 
 
 def pw_trades(key, venue, pages):
@@ -881,6 +897,13 @@ def polywhaler(lb):
         print("polywhaler: skipped (no POLYWHALER_KEY secret)")
         return None
     out = {"t": int(time.time() * 1000), "h": PW_HOURS, "kx": {}, "pm": {}, "sm": {}, "err": ""}
+    prev = {}
+    try:
+        with open(os.path.join(OUT, "polywhaler.json")) as f:
+            prev = json.load(f)
+    except Exception:
+        pass
+    PW_USED.update(prev.get("used") or {})
     try:
         for t in pw_trades(key, "kalshi", 4):
             pw_add(out["kx"], (t.get("market") or {}).get("ticker"), t)
@@ -893,12 +916,7 @@ def polywhaler(lb):
     except Exception as e:
         out["err"] += "polymarket: " + str(e)[:150] + " "
     # Polywhaler's own rating of each capper, refreshed every 12 hours to save requests.
-    old = {}
-    try:
-        with open(os.path.join(OUT, "polywhaler.json")) as f:
-            old = json.load(f).get("sm") or {}
-    except Exception:
-        pass
+    old = prev.get("sm") or {}
     now, fresh = time.time(), 0
     for r in lb[:80]:
         w = wallet_of(r)
@@ -916,6 +934,10 @@ def polywhaler(lb):
             sm, st = d.get("smartMoney") or {}, d.get("stats") or {}
             out["sm"][w] = {"T": int(now), "tier": sm.get("tier"), "score": sm.get("score"), "rank": sm.get("rank"),
                             "wr": st.get("winRate"), "pnl": st.get("pnlUsd"), "ins": bool(d.get("confirmedInsider"))}
+        except PWCap:
+            if o:
+                out["sm"][w] = o
+            continue
         except urllib.error.HTTPError as e:
             out["sm"][w] = {"T": int(now), "tier": None, "nt": 1} if e.code == 404 else (o or {})
             if e.code in (401, 403):
@@ -923,6 +945,10 @@ def polywhaler(lb):
                 break
         except Exception as e:
             print("polywhaler wallet fail", w, str(e)[:100], file=sys.stderr)
+    if not out["kx"] and not out["pm"] and prev.get("used", {}).get("day") == PW_USED["day"]:
+        out["kx"], out["pm"] = prev.get("kx") or {}, prev.get("pm") or {}  # cap hit: keep the last good read
+    out["used"] = dict(PW_USED)
+    print("polywhaler: requests today", PW_USED["n"], "of", PW_DAILY_CAP)
     print("polywhaler: kalshi mkts", len(out["kx"]), "poly mkts", len(out["pm"]), "rated", len(out["sm"]), out["err"])
     return out
 
