@@ -942,9 +942,18 @@ def pw_signal(key):
     if G["all"]["n"] == 0:
         # Backup: Polywhaler's settled-bets feed, kept to sports markets.
         for status in ("win", "loss"):
-            cur = ""
+            cur, q0 = "", None
             for _ in range(6):
-                j = pw_get(f"/outcomes?status={status}&from={pw_since(7 * 24)}&limit=500" + ("&cursor=" + urllib.parse.quote(cur) if cur else ""), key)
+                j = None
+                for q in ([q0] if q0 else [f"/outcomes?status={status}&limit=500", f"/outcomes?status={status}&limit=100", f"/outcomes?status={status}"]):
+                    try:
+                        j = pw_get(q + ("&cursor=" + urllib.parse.quote(cur) if cur else ""), key)
+                        q0 = q
+                        break
+                    except urllib.error.HTTPError as e:
+                        dbg.setdefault("http", []).append(f"{q[:40]} {e.code} " + (e.read().decode("utf-8", "replace")[:160] if hasattr(e, "read") else ""))
+                if j is None:
+                    break
                 rows = []
                 for x in (j.get("data") or []):
                     tr = x.get("trade") if isinstance(x.get("trade"), dict) else x
@@ -1078,7 +1087,13 @@ def polywhaler(lb):
         except PWCap:
             pass
         except Exception as e:
-            out["err"] += "signal: " + str(e)[:150] + " "
+            body = ""
+            if isinstance(e, urllib.error.HTTPError):
+                try:
+                    body = e.read().decode("utf-8", "replace")[:200]
+                except Exception:
+                    pass
+            out["err"] += "signal: " + str(e)[:150] + " " + body + " "
     out["sig"] = sig
     # Polywhaler's own rating of each capper, refreshed every 12 hours to save requests.
     old = prev.get("sm") or {}
