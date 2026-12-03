@@ -1070,11 +1070,7 @@ def polywhaler(lb):
     except Exception as e:
         out["err"] += "polymarket: " + str(e)[:150] + " "
     # 🔥 Hot Games: sports events ranked by whale money over the last 24h (1 request).
-    try:
-        out["hot"] = (pw_get("/markets?time=24h&sports=only&limit=40", key).get("data") or [])
-    except Exception as e:
-        out["err"] += "markets: " + str(e)[:150] + " "
-        out["hot"] = prev.get("hot") or []
+    out["hot"] = []  # Hot Games tab removed
     # 🧩 Split bets: positions built from smaller fills that together pass the whale size (1 request).
     try:
         j = pw_get(f"/positions/aggregated?category=sports&from={pw_since(24)}&limit=500", key)
