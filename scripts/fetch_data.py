@@ -882,7 +882,7 @@ def pw_slim(t):
     m, tr, sm = t.get("market") or {}, t.get("trader") or {}, t.get("smartMoney") or {}
     return {"w": t.get("wallet"), "who": tr.get("name") or tr.get("pseudonym"), "tier": sm.get("tier"),
             "sc": sm.get("score"), "rk": sm.get("rank"), "ttl": m.get("title"), "ev": m.get("eventSlug"),
-            "tk": m.get("ticker"), "cid": m.get("conditionId"), "o": t.get("outcome"), "sd": t.get("side"),
+            "tk": m.get("ticker"), "cid": m.get("conditionId"), "end": m.get("endsAt"), "o": t.get("outcome"), "sd": t.get("side"),
             "usd": round(num(t.get("amountUsd")) or 0), "px": num(t.get("priceProbability")), "at": t.get("tradedAt")}
 
 
@@ -1053,14 +1053,18 @@ def polywhaler(lb):
         pass
     PW_USED.update(prev.get("used") or {})
     try:
-        kt = pw_trades(key, "kalshi", 4)
+        kt = pw_trades(key, "kalshi", 4, 24)
+        out["kh"] = 24
         for t in kt:
             pw_add(out["kx"], (t.get("market") or {}).get("ticker"), t)
         out["kt"] = [pw_slim(t) for t in kt[:400]]  # 🟣 Kalshi Whales tab
     except Exception as e:
         out["err"] += "kalshi: " + str(e)[:150] + " "
     try:
+        out["pp"] = []
         for t in pw_trades(key, "polymarket", 6):
+            if is_prop((t.get("market") or {}).get("title")) and len(out["pp"]) < 200:
+                out["pp"].append(pw_slim(t))  # player props for the Props tab
             sm = t.get("smartMoney") or {}
             pw_add(out["pm"], (t.get("market") or {}).get("conditionId"), t, sm.get("tier") in ("smart", "genius"))
     except Exception as e:
