@@ -1072,7 +1072,7 @@ def polywhaler(lb):
     # ✅ Signal Check: grade whale money on settled sports games, every 6 hours (~25 requests).
     sig = prev.get("sig") or {}
     graded = sum(g.get("n") or 0 for g in sig.get("g") or [])
-    if time.time() - (sig.get("T") or 0) > (6 * 3600 if graded else 3600):
+    if time.time() - (sig.get("T") or 0) > (6 * 3600 if graded else 900):
         try:
             sig = pw_signal(key)
         except PWCap:
