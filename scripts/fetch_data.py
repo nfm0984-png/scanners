@@ -856,10 +856,14 @@ def pw_get(path, key):
         time.sleep(1.5)
 
 
-def pw_trades(key, venue, pages):
-    """Sports whale trades from Polywhaler over the last PW_HOURS hours, newest first."""
+def pw_since(hours):
     import datetime
-    since = (datetime.datetime.utcnow() - datetime.timedelta(hours=PW_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (datetime.datetime.utcnow() - datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pw_trades(key, venue, pages, hours=None):
+    """Sports whale trades from Polywhaler over the last `hours` (default PW_HOURS), newest first."""
+    since = pw_since(hours or PW_HOURS)
     rows, cur = [], ""
     for _ in range(pages):
         q = f"/trades?venue={venue}&sports=only&from={since}&limit=500" + ("&include=smartMoney" if venue == "polymarket" else "")
@@ -872,6 +876,72 @@ def pw_trades(key, venue, pages):
         if not cur:
             break
     return rows
+
+
+def pw_slim(t):
+    m, tr, sm = t.get("market") or {}, t.get("trader") or {}, t.get("smartMoney") or {}
+    return {"w": t.get("wallet"), "who": tr.get("name") or tr.get("pseudonym"), "tier": sm.get("tier"),
+            "sc": sm.get("score"), "rk": sm.get("rank"), "ttl": m.get("title"), "ev": m.get("eventSlug"),
+            "tk": m.get("ticker"), "cid": m.get("conditionId"), "o": t.get("outcome"), "sd": t.get("side"),
+            "usd": round(num(t.get("amountUsd")) or 0), "px": num(t.get("priceProbability")), "at": t.get("tradedAt")}
+
+
+def pw_signal(key):
+    """How did whale money do on SETTLED sports markets over the last 7 days?
+    Per-bet: win rate vs price paid (edge). Per-market: did the side with more whale money win?"""
+    groups = {"all": "All Polymarket whale buys", "smart": "Smart/Genius wallet buys", "big": "$25k+ buys",
+              "long": "Long shots (under 40¢)", "kx": "Kalshi whale buys"}
+    G = {k: {"lab": v, "n": 0, "w": 0, "px": 0.0, "ret": 0.0} for k, v in groups.items()}
+    mk = {}
+
+    def feed(rows, venue):
+        for t in rows:
+            r = t.get("resolution") or {}
+            st = str(r.get("status") or "").lower()
+            m = t.get("market") or {}
+            k = venue + ":" + str(m.get("conditionId") or m.get("ticker") or "")
+            o = str(t.get("outcome") or "").lower()
+            usd = num(t.get("amountUsd")) or 0
+            buy = str(t.get("side") or "BUY").upper() == "BUY"
+            if r.get("winningOutcome") is not None:
+                mk.setdefault(k, {"m": {}, "win": None, "ttl": m.get("title")})["win"] = str(r["winningOutcome"]).lower()
+            if buy and o:
+                mk.setdefault(k, {"m": {}, "win": None, "ttl": m.get("title")})["m"][o] = mk[k]["m"].get(o, 0) + usd
+            if not buy or st not in ("win", "loss"):
+                continue
+            px = num(t.get("priceProbability"))
+            if not px or not 0 < px < 1:
+                continue
+            won = st == "win"
+            sm = (t.get("smartMoney") or {}).get("tier") in ("smart", "genius")
+            keys = ["kx"] if venue == "kx" else ["all"] + (["smart"] if sm else []) + (["big"] if usd >= 25000 else []) + (["long"] if px < 0.4 else [])
+            for g in keys:
+                a = G[g]
+                a["n"] += 1; a["w"] += won; a["px"] += px; a["ret"] += (1 / px - 1) if won else -1
+
+    feed(pw_trades(key, "polymarket", 16, 7 * 24), "pm")
+    try:
+        feed(pw_trades(key, "kalshi", 8, 7 * 24), "kx")
+    except PWCap:
+        pass
+    out = {"T": int(time.time()), "g": [], "mk": {}}
+    for k, a in G.items():
+        n = a["n"]
+        out["g"].append({"k": k, "lab": a["lab"], "n": n, "w": a["w"], "wr": round(a["w"] / n, 3) if n else None,
+                         "px": round(a["px"] / n, 3) if n else None, "edge": round((a["w"] - a["px"]) / n, 3) if n else None,
+                         "roi": round(a["ret"] / n, 3) if n else None})
+    for lab, lop in (("money", 1.0), ("lopsided", 2.0)):
+        n = w = 0
+        for v in mk.values():
+            if not v["win"] or len(v["m"]) < 1:
+                continue
+            srt = sorted(v["m"].items(), key=lambda z: -z[1])
+            top, nxt = srt[0], (srt[1][1] if len(srt) > 1 else 0)
+            if top[1] < 5000 or top[1] < lop * nxt or (lop == 1.0 and top[1] == nxt):
+                continue
+            n += 1; w += top[0] == v["win"]
+        out["mk"][lab] = {"n": n, "w": w}
+    return out
 
 
 def pw_add(agg, k, t, smart=False):
@@ -887,6 +957,41 @@ def pw_add(agg, k, t, smart=False):
         a["sb" if buy else "ss"] += round(usd)
     a["n"] += 1
     a["big"] = max(a["big"], round(usd))
+
+
+def pw_new_cappers(st, lb, old):
+    """Wallets Polywhaler rates Smart/Genius that bet sports lately but aren't on our board.
+    Checked with OUR rules (up over 30 days and 12 months) using Polymarket's free data, not Polywhaler requests."""
+    mine = {wallet_of(r) for r in lb}
+    now, cand = time.time(), {}
+    for t in st:
+        w = str(t.get("w") or "").lower()
+        if w and w not in mine and t.get("tier") in ("smart", "genius"):
+            c = cand.setdefault(w, {"who": t.get("who"), "tier": t.get("tier"), "sc": t.get("sc"), "rk": t.get("rk"), "n": 0, "usd": 0})
+            c["n"] += 1; c["usd"] += t.get("usd") or 0
+    for w, o in old.items():  # keep recent finds for a day
+        if w not in cand and w not in mine and now - (o.get("T") or 0) < 86400:
+            cand[w] = o
+    out, checked = {}, 0
+    for w, c in sorted(cand.items(), key=lambda z: -(z[1].get("usd") or 0))[:40]:
+        o = old.get(w) or {}
+        if o.get("per") and now - (o.get("T") or 0) < 12 * 3600:
+            c.update(per=o["per"], cat=o.get("cat"), T=o["T"])
+        elif checked < 10:
+            checked += 1
+            try:
+                full = [from_v2(r) for r in v2_year(w, 2000)]
+                rows = settled(full, [from_v2(r) for r in v2_pages(w, "OPEN", 1000)])
+                c.update(per=period_stats(rows), cat=cat_records(rows), T=int(now))
+            except Exception as e:
+                print("new capper fail", w, str(e)[:80], file=sys.stderr)
+                continue
+        else:
+            continue
+        p = c["per"]
+        c["ok"] = bool(p["n30"] >= 3 and p["p30"] > 0 and p["p365"] > 0)
+        out[w] = c
+    return out
 
 
 def polywhaler(lb):
@@ -905,8 +1010,10 @@ def polywhaler(lb):
         pass
     PW_USED.update(prev.get("used") or {})
     try:
-        for t in pw_trades(key, "kalshi", 4):
+        kt = pw_trades(key, "kalshi", 4)
+        for t in kt:
             pw_add(out["kx"], (t.get("market") or {}).get("ticker"), t)
+        out["kt"] = [pw_slim(t) for t in kt[:400]]  # 🟣 Kalshi Whales tab
     except Exception as e:
         out["err"] += "kalshi: " + str(e)[:150] + " "
     try:
@@ -915,6 +1022,29 @@ def polywhaler(lb):
             pw_add(out["pm"], (t.get("market") or {}).get("conditionId"), t, sm.get("tier") in ("smart", "genius"))
     except Exception as e:
         out["err"] += "polymarket: " + str(e)[:150] + " "
+    # 🔥 Hot Games: sports events ranked by whale money over the last 24h (1 request).
+    try:
+        out["hot"] = (pw_get("/markets?time=24h&sports=only&limit=40", key).get("data") or [])
+    except Exception as e:
+        out["err"] += "markets: " + str(e)[:150] + " "
+        out["hot"] = prev.get("hot") or []
+    # 🎓 Smart Money Sports: bets by wallets Polywhaler scores 60+ (1 request).
+    try:
+        j = pw_get(f"/smart-money/trades?minScore=60&sports=only&from={pw_since(PW_HOURS)}&limit=200", key)
+        out["st"] = [pw_slim(t) for t in (j.get("data") or [])]
+    except Exception as e:
+        out["err"] += "smart trades: " + str(e)[:150] + " "
+        out["st"] = prev.get("st") or []
+    # ✅ Signal Check: grade whale money on settled sports games, every 6 hours (~25 requests).
+    sig = prev.get("sig") or {}
+    if time.time() - (sig.get("T") or 0) > 6 * 3600:
+        try:
+            sig = pw_signal(key)
+        except PWCap:
+            pass
+        except Exception as e:
+            out["err"] += "signal: " + str(e)[:150] + " "
+    out["sig"] = sig
     # Polywhaler's own rating of each capper, refreshed every 12 hours to save requests.
     old = prev.get("sm") or {}
     now, fresh = time.time(), 0
@@ -949,6 +1079,10 @@ def polywhaler(lb):
         out["kx"], out["pm"] = prev.get("kx") or {}, prev.get("pm") or {}  # cap hit: keep the last good read
     out["used"] = dict(PW_USED)
     print("polywhaler: requests today", PW_USED["n"], "of", PW_DAILY_CAP)
+    try:
+        out["nc"] = pw_new_cappers(out.get("st") or [], lb, prev.get("nc") or {})
+    except Exception as e:
+        out["err"] += "new cappers: " + str(e)[:150] + " "
     print("polywhaler: kalshi mkts", len(out["kx"]), "poly mkts", len(out["pm"]), "rated", len(out["sm"]), out["err"])
     return out
 
