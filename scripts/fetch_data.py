@@ -830,6 +830,103 @@ def kalshi_combos():
             "seen": len(trades), "combo": combo, "pages": pages, "mkts": len(meta), "err": ERR[0]}
 
 
+PW = "https://polywhaler.com/api/v2"
+PW_HOURS = int(os.environ.get("PW_HOURS", "12"))
+
+
+def pw_get(path, key):
+    j = get(PW + path, {"Authorization": "Bearer " + key}, tries=2)
+    time.sleep(0.7)  # stay well under 100 requests/minute
+    return j
+
+
+def pw_trades(key, venue, pages):
+    """Sports whale trades from Polywhaler over the last PW_HOURS hours, newest first."""
+    import datetime
+    since = (datetime.datetime.utcnow() - datetime.timedelta(hours=PW_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows, cur = [], ""
+    for _ in range(pages):
+        q = f"/trades?venue={venue}&sports=only&from={since}&limit=500" + ("&include=smartMoney" if venue == "polymarket" else "")
+        if cur:
+            q += "&cursor=" + urllib.parse.quote(cur)
+        j = pw_get(q, key)
+        rows += (j.get("data") or []) if isinstance(j, dict) else []
+        pg = (j.get("pagination") or {}) if isinstance(j, dict) else {}
+        cur = pg.get("nextCursor") if pg.get("hasMore") else ""
+        if not cur:
+            break
+    return rows
+
+
+def pw_add(agg, k, t, smart=False):
+    """Per market, per outcome: b = USD bought, s = USD sold (sb/ss = by Smart/Genius wallets)."""
+    o = str(t.get("outcome") or "").strip().lower()
+    usd = num(t.get("amountUsd")) or 0
+    if not k or not o or usd <= 0:
+        return
+    a = agg.setdefault(k, {}).setdefault(o, {"b": 0, "s": 0, "sb": 0, "ss": 0, "n": 0, "big": 0})
+    buy = str(t.get("side") or "BUY").upper() == "BUY"
+    a["b" if buy else "s"] += round(usd)
+    if smart:
+        a["sb" if buy else "ss"] += round(usd)
+    a["n"] += 1
+    a["big"] = max(a["big"], round(usd))
+
+
+def polywhaler(lb):
+    """Polywhaler (Quant API): Kalshi + Polymarket sports whale money per market, and Polywhaler's
+    Smart Money rating for our cappers. Needs the POLYWHALER_KEY repo secret. ~700 requests/day."""
+    key = os.environ.get("POLYWHALER_KEY", "")
+    if not key:
+        print("polywhaler: skipped (no POLYWHALER_KEY secret)")
+        return None
+    out = {"t": int(time.time() * 1000), "h": PW_HOURS, "kx": {}, "pm": {}, "sm": {}, "err": ""}
+    try:
+        for t in pw_trades(key, "kalshi", 4):
+            pw_add(out["kx"], (t.get("market") or {}).get("ticker"), t)
+    except Exception as e:
+        out["err"] += "kalshi: " + str(e)[:150] + " "
+    try:
+        for t in pw_trades(key, "polymarket", 6):
+            sm = t.get("smartMoney") or {}
+            pw_add(out["pm"], (t.get("market") or {}).get("conditionId"), t, sm.get("tier") in ("smart", "genius"))
+    except Exception as e:
+        out["err"] += "polymarket: " + str(e)[:150] + " "
+    # Polywhaler's own rating of each capper, refreshed every 12 hours to save requests.
+    old = {}
+    try:
+        with open(os.path.join(OUT, "polywhaler.json")) as f:
+            old = json.load(f).get("sm") or {}
+    except Exception:
+        pass
+    now, fresh = time.time(), 0
+    for r in lb[:80]:
+        w = wallet_of(r)
+        o = old.get(w)
+        if o and now - (o.get("T") or 0) < 12 * 3600:
+            out["sm"][w] = o
+            continue
+        if fresh >= 30:  # spread first-time lookups over a few runs
+            if o:
+                out["sm"][w] = o
+            continue
+        fresh += 1
+        try:
+            d = pw_get(f"/wallets/{w}", key).get("data") or {}
+            sm, st = d.get("smartMoney") or {}, d.get("stats") or {}
+            out["sm"][w] = {"T": int(now), "tier": sm.get("tier"), "score": sm.get("score"), "rank": sm.get("rank"),
+                            "wr": st.get("winRate"), "pnl": st.get("pnlUsd"), "ins": bool(d.get("confirmedInsider"))}
+        except urllib.error.HTTPError as e:
+            out["sm"][w] = {"T": int(now), "tier": None, "nt": 1} if e.code == 404 else (o or {})
+            if e.code in (401, 403):
+                out["err"] += f"wallets: HTTP {e.code} (check the key / Quant plan) "
+                break
+        except Exception as e:
+            print("polywhaler wallet fail", w, str(e)[:100], file=sys.stderr)
+    print("polywhaler: kalshi mkts", len(out["kx"]), "poly mkts", len(out["pm"]), "rated", len(out["sm"]), out["err"])
+    return out
+
+
 def probe(wallet):
     """Record what each data source returns for one wallet so problems are visible in data/debug.json."""
     tests = []
@@ -907,6 +1004,12 @@ def main():
         dump("kalshi_games.json", g)
     except Exception as e:
         print("kalshi games fail", e, file=sys.stderr)
+    try:
+        pw = polywhaler(lb)
+        if pw:
+            dump("polywhaler.json", pw)
+    except Exception as e:
+        print("polywhaler fail", e, file=sys.stderr)
     dump("meta.json", {"t": t, "lb": len(lb)})
 
 
