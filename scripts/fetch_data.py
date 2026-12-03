@@ -1044,7 +1044,7 @@ def polywhaler(lb):
     if not key:
         print("polywhaler: skipped (no POLYWHALER_KEY secret)")
         return None
-    out = {"t": int(time.time() * 1000), "h": PW_HOURS, "kx": {}, "pm": {}, "sm": {}, "err": ""}
+    out = {"t": int(time.time() * 1000), "h": PW_HOURS, "kx": {}, "pm": {}, "sm": {}, "err": "", "dbg": {}}
     prev = {}
     try:
         with open(os.path.join(OUT, "polywhaler.json")) as f:
@@ -1075,6 +1075,25 @@ def polywhaler(lb):
     except Exception as e:
         out["err"] += "markets: " + str(e)[:150] + " "
         out["hot"] = prev.get("hot") or []
+    # 🧩 Split bets: positions built from smaller fills that together pass the whale size (1 request).
+    try:
+        j = pw_get(f"/positions/aggregated?category=sports&from={pw_since(24)}&limit=500", key)
+        ag = []
+        for x in (j.get("data") or []):
+            m = x.get("market") or {}
+            usd = num(pick(x, "valueUsd", "amountUsd", "totalUsd", "sizeUsd", "costUsd", "totalAmountUsd"))
+            if not usd:
+                continue
+            ag.append({"w": str(x.get("wallet") or "").lower(), "cid": m.get("conditionId") or x.get("conditionId"),
+                       "o": x.get("outcome"), "usd": round(usd), "n": pick(x, "fillCount", "tradeCount", "fills", "trades")})
+        if j.get("data") and "ag" not in out["dbg"]:
+            out["dbg"]["ag"] = str(j["data"][0])[:300]
+        out["ag"] = ag
+    except PWCap:
+        out["ag"] = prev.get("ag") or []
+    except Exception as e:
+        out["err"] += "aggregated: " + str(e)[:150] + " "
+        out["ag"] = prev.get("ag") or []
     # 🎓 Smart Money Sports: bets by wallets Polywhaler scores 60+ (1 request).
     try:
         j = pw_get(f"/smart-money/trades?minScore=60&sports=only&from={pw_since(PW_HOURS)}&limit=200", key)
@@ -1105,10 +1124,10 @@ def polywhaler(lb):
     for r in lb[:80]:
         w = wallet_of(r)
         o = old.get(w)
-        if o and now - (o.get("T") or 0) < 12 * 3600:
+        if o and now - (o.get("T") or 0) < 12 * 3600 and ("cl" in o or o.get("nt")):
             out["sm"][w] = o
             continue
-        if fresh >= 30:  # spread first-time lookups over a few runs
+        if fresh >= 20:  # spread first-time lookups over a few runs
             if o:
                 out["sm"][w] = o
             continue
@@ -1116,8 +1135,35 @@ def polywhaler(lb):
         try:
             d = pw_get(f"/wallets/{w}", key).get("data") or {}
             sm, st = d.get("smartMoney") or {}, d.get("stats") or {}
-            out["sm"][w] = {"T": int(now), "tier": sm.get("tier"), "score": sm.get("score"), "rank": sm.get("rank"),
-                            "wr": st.get("winRate"), "pnl": st.get("pnlUsd"), "ins": bool(d.get("confirmedInsider"))}
+            cl = []
+            for c in d.get("clusters") or []:
+                cid = c.get("clusterId") if isinstance(c, dict) else c
+                if cid is not None:
+                    cl.append({"id": str(cid), "c": (c.get("confidence") if isinstance(c, dict) else None),
+                               "n": (c.get("size") if isinstance(c, dict) else None)})
+            if d.get("clusters") and "cl" not in out["dbg"]:
+                out["dbg"]["cl"] = str(d.get("clusters"))[:300]
+            rec = {"T": int(now), "tier": sm.get("tier"), "score": sm.get("score"), "rank": sm.get("rank"),
+                   "wr": st.get("winRate"), "pnl": st.get("pnlUsd"), "ins": bool(d.get("confirmedInsider")), "cl": cl}
+            try:  # 📈 / 📉 score trend over ~30 days
+                import datetime
+                frm = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
+                hj = pw_get(f"/wallets/{w}/score/history?from={frm}", key)
+                H = hj.get("data") if isinstance(hj, dict) else hj
+                H = H.get("history") if isinstance(H, dict) else H
+                pts = [(str(x.get("date") or x.get("day") or ""), num(x.get("score"))) for x in (H or []) if isinstance(x, dict)]
+                pts = sorted(p for p in pts if p[0] and p[1] is not None)
+                if "hist" not in out["dbg"]:
+                    out["dbg"]["hist"] = str((H or [])[:2])[:300]
+                if len(pts) >= 5:
+                    cut = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+                    older = [p for p in pts if p[0] <= cut] or pts[:1]
+                    rec["tr"] = round(pts[-1][1] - older[-1][1], 1)
+            except PWCap:
+                pass
+            except Exception as e:
+                print("score history fail", w, str(e)[:80], file=sys.stderr)
+            out["sm"][w] = rec
         except PWCap:
             if o:
                 out["sm"][w] = o
