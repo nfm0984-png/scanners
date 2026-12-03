@@ -1183,6 +1183,86 @@ def polywhaler(lb):
     return out
 
 
+def kalshi_details(tickers, combo_meta):
+    """Leg-by-leg details for the Kalshi Whales cards, from Kalshi's free public API:
+    what each leg is (stat, game), when it starts, its price now, and whether it already hit.
+    Cached in data/kalshi_legs.json; settled legs are never fetched again."""
+    old = {}
+    try:
+        with open(os.path.join(OUT, "kalshi_legs.json")) as f:
+            old = json.load(f)
+    except Exception:
+        pass
+    MK, EV, CB = old.get("mk") or {}, old.get("ev") or {}, old.get("cb") or {}
+    now, calls = time.time(), [0]
+
+    def kget(path):
+        calls[0] += 1
+        time.sleep(0.12)
+        return get(KALSHI + path, tries=2)
+
+    def market(t):
+        o = MK.get(t)
+        if o and (o.get("res") or now - (o.get("T") or 0) < 20 * 60):
+            return o
+        if calls[0] > 400:
+            return o
+        try:
+            m = kget("/markets/" + urllib.parse.quote(t)).get("market") or {}
+        except Exception as e:
+            print("kalshi market fail", t, str(e)[:80], file=sys.stderr)
+            return o
+        px = None
+        for k in ("last_price_dollars", "yes_ask_dollars"):
+            if m.get(k) not in (None, ""):
+                px = num(m.get(k)); break
+        if px is None and m.get("last_price") is not None:
+            px = (num(m.get("last_price")) or 0) / 100.0
+        MK[t] = o = {"T": int(now), "ttl": m.get("title"), "y": m.get("yes_sub_title"), "ev": m.get("event_ticker"),
+                     "st": m.get("status"), "res": m.get("result") or "", "px": px,
+                     "exp": m.get("expected_expiration_time") or m.get("close_time"),
+                     "occ": m.get("occurrence_datetime") or m.get("event_start_time") or m.get("start_time"),
+                     "legs": [{"t": l.get("market_ticker"), "s": l.get("side")} for l in (m.get("mve_selected_legs") or [])]}
+        return o
+
+    def event(e):
+        if not e or e in EV:
+            return EV.get(e)
+        if calls[0] > 400:
+            return None
+        try:
+            v = kget("/events/" + urllib.parse.quote(e)).get("event") or {}
+            EV[e] = {"ttl": v.get("title"), "sub": v.get("sub_title"), "ser": v.get("series_ticker")}
+        except Exception as ex:
+            print("kalshi event fail", e, str(ex)[:80], file=sys.stderr)
+            EV[e] = None
+        return EV[e]
+
+    for tk in list(dict.fromkeys(t for t in tickers if t))[:60]:
+        legs = [{"t": l.get("market_ticker"), "s": l.get("side")} for l in ((combo_meta.get(tk) or {}).get("mve_selected_legs") or [])]
+        m = market(tk)
+        if not legs and m:
+            legs = m.get("legs") or []
+        if legs:
+            CB[tk] = legs
+            for l in legs[:12]:
+                lm = market(l["t"]) if l.get("t") else None
+                if lm:
+                    event(lm.get("ev"))
+        elif m:
+            event(m.get("ev"))
+    keep = set(tickers)
+    for tk in list(CB):
+        if tk not in keep:
+            del CB[tk]
+    live = {l["t"] for v in CB.values() for l in v} | set(tickers)
+    MK = {k: v for k, v in MK.items() if k in live}
+    evs = {v.get("ev") for v in MK.values() if v}
+    EV = {k: v for k, v in EV.items() if k in evs}
+    print("kalshi details: combos", len(CB), "markets", len(MK), "events", len(EV), "calls", calls[0])
+    return {"t": int(now * 1000), "cb": CB, "mk": MK, "ev": EV}
+
+
 def probe(wallet):
     """Record what each data source returns for one wallet so problems are visible in data/debug.json."""
     tests = []
@@ -1260,12 +1340,18 @@ def main():
         dump("kalshi_games.json", g)
     except Exception as e:
         print("kalshi games fail", e, file=sys.stderr)
+    pw = None
     try:
         pw = polywhaler(lb)
         if pw:
             dump("polywhaler.json", pw)
     except Exception as e:
         print("polywhaler fail", e, file=sys.stderr)
+    try:
+        tks = [r["tk"] for r in k.get("rows") or [] if 0 < (r.get("p") or 0) < 0.97] + [t.get("tk") for t in ((pw or {}).get("kt") or [])]
+        dump("kalshi_legs.json", kalshi_details(tks, k.get("meta") or {}))
+    except Exception as e:
+        print("kalshi details fail", e, file=sys.stderr)
     dump("meta.json", {"t": t, "lb": len(lb)})
 
 
