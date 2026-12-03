@@ -903,10 +903,11 @@ def pw_signal(key):
             o = str(t.get("outcome") or "").lower()
             usd = num(t.get("amountUsd")) or 0
             buy = str(t.get("side") or "BUY").upper() == "BUY"
+            e = mk.setdefault(k, {"m": {}, "win": None})
             if r.get("winningOutcome") is not None:
-                mk.setdefault(k, {"m": {}, "win": None, "ttl": m.get("title")})["win"] = str(r["winningOutcome"]).lower()
+                e["win"] = str(r["winningOutcome"]).lower()
             if buy and o:
-                mk.setdefault(k, {"m": {}, "win": None, "ttl": m.get("title")})["m"][o] = mk[k]["m"].get(o, 0) + usd
+                e["m"][o] = e["m"].get(o, 0) + usd
             if not buy or st not in ("win", "loss"):
                 continue
             px = num(t.get("priceProbability"))
