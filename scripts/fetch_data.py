@@ -894,18 +894,32 @@ def pw_signal(key):
     G = {k: {"lab": v, "n": 0, "w": 0, "px": 0.0, "ret": 0.0} for k, v in groups.items()}
     mk = {}
 
+    dbg = {"st": {}, "keys": None, "rows": 0}
+
     def feed(rows, venue):
         for t in rows:
+            if isinstance(t.get("trade"), dict):  # /outcomes items may wrap the trade
+                t = dict(t["trade"], resolution=t.get("resolution") or t["trade"].get("resolution") or {k: t.get(k) for k in ("status", "winningOutcome")})
             r = t.get("resolution") or {}
-            st = str(r.get("status") or "").lower()
+            if not isinstance(r, dict):
+                r = {}
+            if dbg["keys"] is None and (r or t.get("status")):
+                dbg["keys"] = sorted(r.keys())[:12] or ["top:" + str(t.get("status"))]
+            st = str(r.get("status") or t.get("status") or "").lower()
+            st = {"won": "win", "lost": "loss", "lose": "loss", "winner": "win", "loser": "loss"}.get(st, st)
+            wo = r.get("winningOutcome", r.get("winner"))
+            if st not in ("win", "loss") and wo is not None and t.get("outcome"):
+                st = "win" if str(wo).lower() == str(t.get("outcome")).lower() else "loss"
+            dbg["st"][st or "none"] = dbg["st"].get(st or "none", 0) + 1
+            dbg["rows"] += 1
             m = t.get("market") or {}
             k = venue + ":" + str(m.get("conditionId") or m.get("ticker") or "")
             o = str(t.get("outcome") or "").lower()
             usd = num(t.get("amountUsd")) or 0
             buy = str(t.get("side") or "BUY").upper() == "BUY"
             e = mk.setdefault(k, {"m": {}, "win": None})
-            if r.get("winningOutcome") is not None:
-                e["win"] = str(r["winningOutcome"]).lower()
+            if wo is not None:
+                e["win"] = str(wo).lower()
             if buy and o:
                 e["m"][o] = e["m"].get(o, 0) + usd
             if not buy or st not in ("win", "loss"):
@@ -925,7 +939,26 @@ def pw_signal(key):
         feed(pw_trades(key, "kalshi", 8, 7 * 24), "kx")
     except PWCap:
         pass
-    out = {"T": int(time.time()), "g": [], "mk": {}}
+    if G["all"]["n"] == 0:
+        # Backup: Polywhaler's settled-bets feed, kept to sports markets.
+        for status in ("win", "loss"):
+            cur = ""
+            for _ in range(6):
+                j = pw_get(f"/outcomes?status={status}&from={pw_since(7 * 24)}&limit=500" + ("&cursor=" + urllib.parse.quote(cur) if cur else ""), key)
+                rows = []
+                for x in (j.get("data") or []):
+                    tr = x.get("trade") if isinstance(x.get("trade"), dict) else x
+                    cat = str(((tr.get("market") or {}).get("category")) or "").lower()
+                    if cat in ("sports", "esports", ""):
+                        y = dict(x)
+                        y.setdefault("status", status)
+                        rows.append(y)
+                feed(rows, "pm")
+                pg = j.get("pagination") or {}
+                cur = pg.get("nextCursor") if pg.get("hasMore") else ""
+                if not cur:
+                    break
+    out = {"T": int(time.time()), "g": [], "mk": {}, "dbg": dbg}
     for k, a in G.items():
         n = a["n"]
         out["g"].append({"k": k, "lab": a["lab"], "n": n, "w": a["w"], "wr": round(a["w"] / n, 3) if n else None,
@@ -1038,7 +1071,8 @@ def polywhaler(lb):
         out["st"] = prev.get("st") or []
     # ✅ Signal Check: grade whale money on settled sports games, every 6 hours (~25 requests).
     sig = prev.get("sig") or {}
-    if time.time() - (sig.get("T") or 0) > 6 * 3600:
+    graded = sum(g.get("n") or 0 for g in sig.get("g") or [])
+    if time.time() - (sig.get("T") or 0) > (6 * 3600 if graded else 3600):
         try:
             sig = pw_signal(key)
         except PWCap:
