@@ -103,7 +103,7 @@ def run(out_dir, lb, pos, pw, get, sport_of, wallet_of):
                 continue
             if now - (r.get("lastAt") or r.get("boughtAt") or 0) > 2 * 86400:
                 continue  # only fresh bets count as live picks
-            sp = sport_of(r.get("title"))
+            sp = sport_of(str(r.get("title") or "") + " " + str(slug))
             if sp == "Other":
                 continue
             k = slug + "|" + str(r.get("outcome"))
