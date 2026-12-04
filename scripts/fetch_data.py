@@ -1067,6 +1067,7 @@ def polywhaler(lb):
                 out["pp"].append(pw_slim(t))  # player props for the Props tab
             sm = t.get("smartMoney") or {}
             pw_add(out["pm"], (t.get("market") or {}).get("conditionId"), t, sm.get("tier") in ("smart", "genius"))
+            pw_add(out.setdefault("pms", {}), (t.get("market") or {}).get("marketSlug"), t, sm.get("tier") in ("smart", "genius"))
     except Exception as e:
         out["err"] += "polymarket: " + str(e)[:150] + " "
     # 🔥 Hot Games: sports events ranked by whale money over the last 24h (1 request).
@@ -1309,6 +1310,7 @@ def dump(name, obj):
 
 def main():
     t = int(time.time() * 1000)
+    pos = {}
     _old_lb()  # remember last run's backtests before leaderboard.json is overwritten
     lb = leaderboard()
     print("leaderboard rows:", len(lb))
@@ -1352,6 +1354,11 @@ def main():
         dump("kalshi_legs.json", kalshi_details(tks, k.get("meta") or {}))
     except Exception as e:
         print("kalshi details fail", e, file=sys.stderr)
+    try:  # 🧠 self-learning: log picks, grade settled ones, update data/model.json
+        import learn
+        learn.run(OUT, lb, pos, pw, get, sport_of, wallet_of)
+    except Exception as e:
+        print("learn fail", e, file=sys.stderr)
     dump("meta.json", {"t": t, "lb": len(lb)})
 
 
