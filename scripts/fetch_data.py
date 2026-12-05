@@ -1322,7 +1322,7 @@ def kalshi_bettors(names):
                         side = r.get("taker_side") if r.get("taker_nickname") == nm else (r.get("maker_side") or ("no" if r.get("taker_side") == "yes" else "yes"))
                         tr.append({"tk": r.get("ticker") or r.get("market_ticker"), "s": side or r.get("side"),
                                    "px": num(r.get("price_dollars")) if r.get("price_dollars") is not None else (num(r.get("yes_price")) or 0) / 100.0,
-                                   "n": num(r.get("count_fp") or r.get("count")), "ts": r.get("created_time") or r.get("ts")})
+                                   "n": num(r.get("count_fp") or r.get("count")), "ts": r.get("create_date") or r.get("created_time") or r.get("ts")})
                     rec["tr"] = tr
                     break
             except Exception as e:
