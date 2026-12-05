@@ -157,8 +157,9 @@ def run(out_dir, lb, pos, pw, get, sport_of, wallet_of):
         v["chk"] = int(now)
         checked += 1
         try:
-            j = get(GAMMA + "?slug=" + urllib.parse.quote(v["slug"]))
-            m = (j[0] if isinstance(j, list) and j else j) or {}
+            # finished markets are only returned when asked for with closed=true
+            j = get(GAMMA + "?closed=true&slug=" + urllib.parse.quote(v["slug"]))
+            m = (j[0] if isinstance(j, list) and j else (j if isinstance(j, dict) else {})) or {}
             if not m.get("closed"):
                 if now - v["t"] > 14 * 86400:
                     del O[k]  # never settled (cancelled / delisted)
