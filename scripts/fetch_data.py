@@ -1264,6 +1264,74 @@ def kalshi_details(tickers, combo_meta):
     return {"t": int(now * 1000), "cb": CB, "mk": MK, "ev": EV}
 
 
+KSOC = "https://api.elections.kalshi.com/v1/social"
+
+
+def kalshi_bettors(names):
+    """Public Kalshi bettor records (the same keyless API kalshi.com profile pages use):
+    profit, money traded, markets, and recent trades. Money values are in 1/10,000 of a dollar.
+    Bettors who hide their stats come back as private. Cached 6h per bettor."""
+    old = {}
+    try:
+        with open(os.path.join(OUT, "kalshi_bettors.json")) as f:
+            old = json.load(f)
+    except Exception:
+        pass
+    B, now, calls = old.get("b") or {}, time.time(), 0
+    dbg = old.get("dbg") or {}
+    for nm in list(dict.fromkeys(n for n in names if n))[:60]:
+        o = B.get(nm)
+        if o and now - (o.get("T") or 0) < 6 * 3600:
+            continue
+        if calls > 180:
+            break
+        q = urllib.parse.quote(nm)
+        rec = {"T": int(now)}
+        try:
+            calls += 1
+            p = get(f"{KSOC}/profile?nickname={q}", tries=2)
+            p = p.get("profile") or p
+            rec.update(fol=p.get("follower_count") or p.get("followers"), joined=p.get("created_ts") or p.get("joined_ts") or p.get("created_time"),
+                       cats=p.get("top_categories") or p.get("categories"))
+        except Exception as e:
+            rec["err"] = str(e)[:80]
+        try:
+            calls += 1
+            m = get(f"{KSOC}/profile/metrics?nickname={q}", tries=2)
+            m = m.get("metrics") or m
+            if m.get("pnl") is None and m.get("dollars_traded") is None:
+                rec["priv"] = 1
+            else:
+                rec.update(pnl=round((m.get("pnl") or 0) / 10000.0, 2), traded=round((m.get("dollars_traded") or 0) / 10000.0, 2),
+                           mk=m.get("num_markets_traded"), oi=m.get("open_interest"))
+        except urllib.error.HTTPError as e:
+            rec["priv"] = 1 if e.code in (401, 403, 404) else rec.get("priv")
+        except Exception as e:
+            rec["err"] = str(e)[:80]
+        # recent trades: try the endpoints kalshi.com uses; keep whichever answers
+        for path in (f"/trades?nickname={q}&limit=50", f"/profile/trades?nickname={q}&limit=50"):
+            try:
+                calls += 1
+                t = get(KSOC + path, tries=1)
+                rows = t.get("trades") if isinstance(t, dict) else t
+                if isinstance(rows, list):
+                    if rows and "trades" not in dbg:
+                        dbg["trades"] = {"path": path, "keys": sorted(rows[0].keys())[:30], "top": sorted(t.keys()) if isinstance(t, dict) else []}
+                    tr = []
+                    for r in rows[:50]:
+                        side = r.get("taker_side") if r.get("taker_nickname") == nm else (r.get("maker_side") or ("no" if r.get("taker_side") == "yes" else "yes"))
+                        tr.append({"tk": r.get("ticker") or r.get("market_ticker"), "s": side or r.get("side"),
+                                   "px": num(r.get("price_dollars")) if r.get("price_dollars") is not None else (num(r.get("yes_price")) or 0) / 100.0,
+                                   "n": num(r.get("count_fp") or r.get("count")), "ts": r.get("created_time") or r.get("ts")})
+                    rec["tr"] = tr
+                    break
+            except Exception as e:
+                dbg.setdefault("trade_errs", {})[path.split("?")[0]] = str(e)[:80]
+        B[nm] = rec
+    print("kalshi bettors:", len(B), "calls", calls)
+    return {"t": int(now * 1000), "b": B, "dbg": dbg}
+
+
 def probe(wallet):
     """Record what each data source returns for one wallet so problems are visible in data/debug.json."""
     tests = []
@@ -1354,6 +1422,10 @@ def main():
         dump("kalshi_legs.json", kalshi_details(tks, k.get("meta") or {}))
     except Exception as e:
         print("kalshi details fail", e, file=sys.stderr)
+    try:  # public records of the named Kalshi bettors on the Whales tab
+        dump("kalshi_bettors.json", kalshi_bettors([t.get("who") for t in ((pw or {}).get("kt") or [])]))
+    except Exception as e:
+        print("kalshi bettors fail", e, file=sys.stderr)
     try:  # 🧠 self-learning: log picks, grade settled ones, update data/model.json
         import learn
         learn.run(OUT, lb, pos, pw, get, sport_of, wallet_of)
