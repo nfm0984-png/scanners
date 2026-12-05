@@ -1281,7 +1281,7 @@ def kalshi_bettors(names):
     dbg = old.get("dbg") or {}
     for nm in list(dict.fromkeys(n for n in names if n))[:60]:
         o = B.get(nm)
-        if o and now - (o.get("T") or 0) < 6 * 3600:
+        if o and now - (o.get("T") or 0) < 6 * 3600 and (not o.get("tr") or o["tr"][0].get("ts")):
             continue
         if calls > 180:
             break
